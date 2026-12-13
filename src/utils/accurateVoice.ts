@@ -31,7 +31,7 @@ const pickMimeType = () =>
   ) || '';
 
 export class VoiceError extends Error {
-  constructor(public kind: 'blocked' | 'no-mic' | 'silence' | 'server', message: string) {
+  constructor(public kind: 'blocked' | 'no-mic' | 'silence' | 'unclear' | 'server', message: string) {
     super(message);
   }
 }
@@ -125,6 +125,7 @@ export async function startRecording(callbacks: { onSpeech?: () => void; onTrans
       body: JSON.stringify({ audio, mimeType: blob.type })
     });
     const data = await res.json().catch(() => ({}));
+    if (res.status === 422) throw new VoiceError('unclear', data.error || "We couldn't make that out. Try once more, a little slower.");
     if (!res.ok) throw new VoiceError('server', data.error || 'Voice search is unavailable right now. Type the word instead.');
     return String(data.text || '').trim();
   })();

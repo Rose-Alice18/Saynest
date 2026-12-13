@@ -60,6 +60,15 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
         if (heard) {
           setTranscript(heard);
           setManualInput(heard);
+          // A single word may have look-alikes that sound the same (boys / buoys)
+          if (heard.split(/\s+/).length <= 2) {
+            fetch(`/api/homophones?word=${encodeURIComponent(heard)}`)
+              .then((r) => r.json())
+              .then((d) => {
+                if (recordingRef.current === rec && Array.isArray(d.words) && d.words.length) setAlternatives(d.words);
+              })
+              .catch(() => {});
+          }
         } else {
           setErrorStatus("We couldn't make out any words. Tap Listen Again, or type below.");
         }
@@ -268,7 +277,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
                 : isListening
                   ? 'Speak clearly, then pause'
               : transcript
-                ? 'Tap what you said, fix it in the box below, or try again'
+                ? 'Fix it in the box if needed, then tap Search'
                 : 'Tap the microphone to speak, or type below'}
           </p>
 
@@ -296,27 +305,12 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
 
         {/* What we heard: confirm before searching, since speech
             recognition often mishears. Other guesses are one tap away. */}
-        {transcript && !isListening && (
+        {transcript && !isListening && alternatives.length > 0 && (
           <div className="space-y-2 text-left">
-            <button
-              type="button"
-              autoFocus
-              onClick={() => {
-                onSearch(transcript);
-                onClose();
-              }}
-              className="w-full p-3 bg-white hover:bg-[#FFFBEA] rounded-2xl border-2 border-[#FFE042] text-sm font-bold text-stone-900 flex items-center justify-between shadow-2xs transition-colors"
-            >
-              <span className="truncate">"{transcript}"</span>
-              <span className="py-1 px-3 bg-[#FFE042] rounded-xl text-xs font-bold flex items-center gap-1 shrink-0 ml-2">
-                Search <ArrowRight className="w-3.5 h-3.5" />
-              </span>
-            </button>
-
             {alternatives.length > 0 && (
               <div>
                 <div className="text-[10px] font-bold text-stone-400 uppercase tracking-wider mb-1.5">
-                  Or did you say:
+                  Or did you mean:
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {alternatives.map((alt) => (
@@ -345,20 +339,30 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
         )}
 
         {/* Direct Manual Fallback Input */}
-        <form onSubmit={handleManualSubmit} className="pt-2 border-t border-stone-200/80">
+        {/* One box: what was heard goes here, so you can fix it before searching */}
+        <form onSubmit={handleManualSubmit} className={transcript && !isListening ? '' : 'pt-2 border-t border-stone-200/80'}>
           <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 absolute left-3 text-stone-400" />
             <input
               type="text"
               value={manualInput}
               onChange={(e) => setManualInput(e.target.value)}
-              placeholder="Or type word directly..."
-              className="w-full pl-8 pr-16 py-2 bg-white rounded-xl border border-stone-200 text-xs font-medium text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-[#FFE042]"
+              placeholder="Or type the word…"
+              aria-label="Word or phrase to look up"
+              autoCapitalize="none"
+              enterKeyHint="search"
+              className={`w-full pl-8 pr-20 bg-white rounded-xl text-stone-900 placeholder-stone-400 focus:outline-none focus:ring-2 focus:ring-[#FFE042] ${
+                transcript && !isListening
+                  ? 'py-3 border-2 border-[#FFE042] text-base font-bold'
+                  : 'py-2 border border-stone-200 text-base sm:text-xs font-medium'
+              }`}
             />
             <button
               type="submit"
               disabled={!manualInput.trim()}
-              className="absolute right-1.5 py-1 px-2.5 bg-stone-900 hover:bg-stone-800 disabled:opacity-30 text-white rounded-lg text-[11px] font-bold transition-all"
+              className={`absolute right-1.5 px-3 rounded-lg font-bold transition-all disabled:opacity-30 ${
+                transcript && !isListening ? 'py-2 bg-[#FFE042] hover:bg-[#F7D836] text-stone-900 text-xs' : 'py-1 bg-stone-900 hover:bg-stone-800 text-white text-[11px]'
+              }`}
             >
               Search
             </button>

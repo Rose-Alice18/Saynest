@@ -957,7 +957,14 @@ app.post('/api/transcribe', async (req, res) => {
   if (bytes.length > 6_000_000) return res.status(413).json({ error: 'That recording was too long. Keep it under a minute.' });
   const ext = type.includes('mp4') || type.includes('m4a') || type.includes('aac') ? 'm4a' : type.includes('ogg') ? 'ogg' : type.includes('wav') ? 'wav' : type.includes('mpeg') ? 'mp3' : 'webm';
 
-  const models = workingTranscribeModel ? [workingTranscribeModel] : TRANSCRIBE_MODELS;
+  // Start with the model that worked last time, but keep the others as backups
+  const models = workingTranscribeModel
+    ? [workingTranscribeModel, ...TRANSCRIBE_MODELS.filter((m) => m !== workingTranscribeModel)]
+    : TRANSCRIBE_MODELS;
+  // For one short word the newer models sometimes answer in another alphabet
+  // ("Боис" for "buoys") despite language=en. Only English letters count.
+  const isEnglishScript = (t: string) => /[a-z]/i.test(t) && !/[^\u0000-\u024F\u2018-\u201F\s]/.test(t);
+  let otherScript = '';
   for (const model of models) {
     try {
       const form = new FormData();
@@ -967,7 +974,7 @@ app.post('/api/transcribe', async (req, res) => {
       // Tells the model what kind of thing is being said, which helps with rare words
       form.append(
         'prompt',
-        'Someone is saying an English word, phrase, idiom, quote or line of a song or poem to look it up in a dictionary.'
+        'English only. Someone is saying an English word, phrase, idiom, quote or line of a song or poem to look it up in an English dictionary, for example: buoys, ubiquitous, by the same token.'
       );
       const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
         method: 'POST',
@@ -989,14 +996,53 @@ app.post('/api/transcribe', async (req, res) => {
         return res.status(502).json({ error: 'Voice search is busy right now. Try again, or type the word.' });
       }
       const data: any = await r.json();
-      workingTranscribeModel = model;
       const text = String(data.text || '').trim().replace(/[.!?]+$/, '');
+      if (text && !isEnglishScript(text)) {
+        console.warn(`Transcription with ${model} came back in another script ("${text}"), trying the next model`);
+        otherScript ||= text;
+        continue;
+      }
+      workingTranscribeModel ??= model;
       return res.json({ text, model });
     } catch (err) {
       console.warn(`Transcription with ${model} errored:`, err);
     }
   }
+  if (otherScript) {
+    return res.status(422).json({ error: "We couldn't make that out as English. Try saying it once more, a little slower, or type it." });
+  }
   res.status(502).json({ error: 'Voice search is unavailable right now. Try again, or type the word.' });
+});
+
+// ---------------------------------------------------------------------------
+// Words that sound the same ("boys" / "buoys", "their" / "there")
+//
+// Voice search can't tell homophones apart, so after it hears a single word the
+// app offers the others as one-tap choices.
+const homophoneCache = new Map<string, string[]>();
+
+app.get('/api/homophones', async (req, res) => {
+  const word = String(req.query.word || '').trim().toLowerCase();
+  if (!word || word.split(/\s+/).length > 2 || word.length > 30 || !/^[a-z' -]+$/.test(word)) return res.json({ words: [] });
+  if (homophoneCache.has(word)) return res.json({ words: homophoneCache.get(word) });
+  let words: string[] = [];
+  if (aiProviders.length > 0) {
+    try {
+      const result = await generateJson(
+        `List English words or short phrases that are pronounced the same as "${word}" in British or American English (homophones), e.g. "boys" -> ["buoys"], "their" -> ["there", "they're"], "flour" -> ["flower"].
+Only real dictionary words, no spelling variants of "${word}" itself. Return ONLY JSON: {"words": ["..."]} with at most 4, or {"words": []} if there are none.`,
+        { timeoutMs: 6000 }
+      );
+      if (Array.isArray(result?.words)) {
+        words = result.words
+          .filter((w: any) => typeof w === 'string' && w.trim() && w.trim().toLowerCase() !== word)
+          .map((w: string) => w.trim())
+          .slice(0, 4);
+      }
+    } catch {}
+  }
+  homophoneCache.set(word, words);
+  res.json({ words });
 });
 
 async function startServer() {
