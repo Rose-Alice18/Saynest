@@ -23,6 +23,8 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
   const recordingRef = useRef<Recording | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  // Which engine heard it, shown small so a bad result can be traced
+  const [heardBy, setHeardBy] = useState<'ai' | 'phone' | null>(null);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Some browsers keep "listening" forever without reporting anything. Stop
@@ -40,6 +42,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
 
   const startListening = async () => {
     if (typeof window === 'undefined') return;
+    setHeardBy(null);
     recordingRef.current?.cancel();
     if (await isAccurateVoiceAvailable()) {
       setErrorStatus(null);
@@ -50,7 +53,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
         recordingRef.current = rec;
         setIsRecording(true);
         setIsListening(true);
-        const text = await rec.result.finally(() => {
+        const { text, alternatives: aiAlternatives } = await rec.result.finally(() => {
           setIsRecording(false);
           setIsListening(false);
           setIsTranscribing(false);
@@ -60,12 +63,16 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
         if (heard) {
           setTranscript(heard);
           setManualInput(heard);
+          setHeardBy('ai');
+          // The two listeners disagreed: their other likely meanings
+          if (aiAlternatives.length) setAlternatives(aiAlternatives.map(cleanHeard).filter(Boolean));
           // A single word may have look-alikes that sound the same (boys / buoys)
           if (heard.split(/\s+/).length <= 2) {
             fetch(`/api/homophones?word=${encodeURIComponent(heard)}`)
               .then((r) => r.json())
               .then((d) => {
-                if (recordingRef.current === rec && Array.isArray(d.words) && d.words.length) setAlternatives(d.words);
+                if (recordingRef.current === rec && Array.isArray(d.words) && d.words.length)
+                  setAlternatives((prev) => [...prev, ...d.words.filter((w: string) => !prev.includes(w))].slice(0, 5));
               })
               .catch(() => {});
           }
@@ -154,6 +161,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
             setTranscript(guesses[0]);
             setManualInput(guesses[0]);
             setAlternatives(guesses.slice(1));
+            setHeardBy('phone');
           }
           setIsListening(false);
         } else if (cleanHeard(interimText)) {
@@ -277,7 +285,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
                 : isListening
                   ? 'Speak clearly, then pause'
               : transcript
-                ? 'Fix it in the box if needed, then tap Search'
+                ? `Fix it in the box if needed, then tap Search${heardBy === 'ai' ? ' · Heard by SayNest AI' : heardBy === 'phone' ? " · Heard by your phone" : ''}`
                 : 'Tap the microphone to speak, or type below'}
           </p>
 

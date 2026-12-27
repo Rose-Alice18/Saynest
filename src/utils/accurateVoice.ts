@@ -21,8 +21,8 @@ export interface Recording {
   stop: () => void;
   /** Stop and throw the recording away */
   cancel: () => void;
-  /** The transcribed text ('' if nothing was heard) */
-  result: Promise<string>;
+  /** What was heard ('' if nothing), plus other likely words or phrases */
+  result: Promise<{ text: string; alternatives: string[] }>;
 }
 
 const pickMimeType = () =>
@@ -109,7 +109,7 @@ export async function startRecording(callbacks: { onSpeech?: () => void; onTrans
   const result = (async () => {
     await stopped;
     cleanup();
-    if (cancelled) return '';
+    if (cancelled) return { text: '', alternatives: [] };
     if (!heardSpeech) throw new VoiceError('silence', "We didn't hear anything. Tap the mic and speak a little closer.");
     callbacks.onTranscribing?.();
     const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' });
@@ -127,7 +127,10 @@ export async function startRecording(callbacks: { onSpeech?: () => void; onTrans
     const data = await res.json().catch(() => ({}));
     if (res.status === 422) throw new VoiceError('unclear', data.error || "We couldn't make that out. Try once more, a little slower.");
     if (!res.ok) throw new VoiceError('server', data.error || 'Voice search is unavailable right now. Type the word instead.');
-    return String(data.text || '').trim();
+    return {
+      text: String(data.text || '').trim(),
+      alternatives: Array.isArray(data.alternatives) ? data.alternatives.filter((a: any) => typeof a === 'string' && a.trim()) : []
+    };
   })();
 
   recorder.start(250);

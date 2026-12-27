@@ -938,14 +938,79 @@ List at most 6, most important first. If the post isn't about any particular wor
 // around my car" for "you drew stars around my scars"). When an OpenAI key is
 // set, the app records a few seconds of audio and we send it to OpenAI's
 // transcription models instead. A few seconds cost a fraction of a cent.
-const TRANSCRIBE_MODELS = [process.env.OPENAI_TRANSCRIBE_MODEL, 'gpt-4o-mini-transcribe', 'gpt-4o-transcribe', 'whisper-1'].filter(
-  Boolean
-) as string[];
-let workingTranscribeModel: string | null = null;
+// Two different models listen to the same recording at once: the most accurate
+// one, and Whisper (good with accents). If they disagree, the AI picks which
+// English word, phrase or idiom the person most likely meant ("Say the least"
+// -> "to say the least") and the rest become one-tap choices.
+const PRIMARY_TRANSCRIBE_MODELS = [process.env.OPENAI_TRANSCRIBE_MODEL, 'gpt-4o-transcribe', 'gpt-4o-mini-transcribe'].filter(Boolean) as string[];
+const SECOND_TRANSCRIBE_MODEL = 'whisper-1';
+let workingPrimaryModel: string | null = null;
+
+const TRANSCRIBE_PROMPT =
+  'English only. Someone is saying an English word, phrase, idiom, quote or line of a song or poem to look it up in an English dictionary, ' +
+  'for example: buoys, ubiquitous, by the same token, to say the least, notwithstanding.';
+// For one short word, models sometimes answer in another alphabet ("Боис" for "buoys")
+const isEnglishScript = (t: string) => /[a-z]/i.test(t) && !/[^\u0000-\u024F\u2018-\u201F\s]/.test(t);
+// People often say the word twice ("say the least, say the least"): keep it once
+const cleanTranscript = (t: string) => {
+  const text = String(t || '').trim().replace(/[.!?]+$/, '').replace(/\s+/g, ' ');
+  const twice = text.match(/^(.+?)[\s,.;!?-]+\1$/i);
+  return twice ? twice[1] : text;
+};
+const sameText = (a: string, b: string) => a.toLowerCase().replace(/[^a-z' ]/g, '') === b.toLowerCase().replace(/[^a-z' ]/g, '');
 
 app.get('/api/transcribe/status', (_req, res) => {
   res.json({ available: !!process.env.OPENAI_API_KEY });
 });
+
+type TranscribeResult = { text?: string; fatal?: 'audio' | 'busy'; modelMissing?: boolean };
+
+async function transcribeOnce(bytes: Buffer, type: string, ext: string, model: string): Promise<TranscribeResult> {
+  try {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(bytes)], { type }), `speech.${ext}`);
+    form.append('model', model);
+    form.append('language', 'en');
+    form.append('prompt', TRANSCRIBE_PROMPT);
+    const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: form,
+      signal: AbortSignal.timeout(20000)
+    });
+    if (r.status === 404 || r.status === 400) {
+      const detail = await r.text();
+      console.warn(`Transcription with ${model} failed (${r.status}): ${detail.slice(0, 200)}`);
+      return /model/i.test(detail) || r.status === 404 ? { modelMissing: true } : { fatal: 'audio' };
+    }
+    if (!r.ok) {
+      console.warn(`Transcription with ${model} failed (${r.status})`);
+      return { fatal: 'busy' };
+    }
+    const data: any = await r.json();
+    return { text: cleanTranscript(data.text) };
+  } catch (err) {
+    console.warn(`Transcription with ${model} errored:`, err);
+    return { fatal: 'busy' };
+  }
+}
+
+/** The most accurate model this account has, falling back down the list */
+async function transcribePrimary(bytes: Buffer, type: string, ext: string): Promise<TranscribeResult> {
+  const order = workingPrimaryModel
+    ? [workingPrimaryModel, ...PRIMARY_TRANSCRIBE_MODELS.filter((m) => m !== workingPrimaryModel)]
+    : PRIMARY_TRANSCRIBE_MODELS;
+  let last: TranscribeResult = { fatal: 'busy' };
+  for (const model of order) {
+    last = await transcribeOnce(bytes, type, ext, model);
+    if (last.text !== undefined) {
+      workingPrimaryModel ??= model;
+      return last;
+    }
+    if (!last.modelMissing) return last;
+  }
+  return last;
+}
 
 app.post('/api/transcribe', async (req, res) => {
   if (!process.env.OPENAI_API_KEY) return res.status(503).json({ error: 'Accurate voice search is not set up.' });
@@ -953,65 +1018,57 @@ app.post('/api/transcribe', async (req, res) => {
   if (typeof audio !== 'string' || !audio) return res.status(400).json({ error: 'No recording was sent.' });
   const type = typeof mimeType === 'string' && /^audio\/[\w.+-]+/.test(mimeType) ? mimeType.split(';')[0] : 'audio/webm';
   const bytes = Buffer.from(audio, 'base64');
-  if (bytes.length < 1000) return res.status(400).json({ error: "That recording was too short. Hold the mic and speak a little longer." });
+  if (bytes.length < 1000) return res.status(400).json({ error: 'That recording was too short. Hold the mic and speak a little longer.' });
   if (bytes.length > 6_000_000) return res.status(413).json({ error: 'That recording was too long. Keep it under a minute.' });
   const ext = type.includes('mp4') || type.includes('m4a') || type.includes('aac') ? 'm4a' : type.includes('ogg') ? 'ogg' : type.includes('wav') ? 'wav' : type.includes('mpeg') ? 'mp3' : 'webm';
 
-  // Start with the model that worked last time, but keep the others as backups
-  const models = workingTranscribeModel
-    ? [workingTranscribeModel, ...TRANSCRIBE_MODELS.filter((m) => m !== workingTranscribeModel)]
-    : TRANSCRIBE_MODELS;
-  // For one short word the newer models sometimes answer in another alphabet
-  // ("Боис" for "buoys") despite language=en. Only English letters count.
-  const isEnglishScript = (t: string) => /[a-z]/i.test(t) && !/[^\u0000-\u024F\u2018-\u201F\s]/.test(t);
-  let otherScript = '';
-  for (const model of models) {
+  // Both listen at the same time
+  const [first, second] = await Promise.all([
+    transcribePrimary(bytes, type, ext),
+    transcribeOnce(bytes, type, ext, SECOND_TRANSCRIBE_MODEL)
+  ]);
+  const heard: string[] = [];
+  for (const r of [first, second]) {
+    if (r.text && isEnglishScript(r.text) && !heard.some((h) => sameText(h, r.text!))) heard.push(r.text);
+  }
+
+  if (!heard.length) {
+    const anyText = [first.text, second.text].some((t) => t);
+    if (anyText) return res.status(422).json({ error: "We couldn't make that out as English. Try saying it once more, a little slower, or type it." });
+    if (first.fatal === 'audio' && second.fatal === 'audio') return res.status(400).json({ error: "We couldn't read that recording. Try again, or type the word." });
+    return res.status(502).json({ error: 'Voice search is busy right now. Try again, or type the word.' });
+  }
+
+  // They agree: done
+  if (heard.length === 1) return res.json({ text: heard[0], alternatives: [], heardBy: 'ai' });
+
+  // They disagree: work out which dictionary entry was meant
+  let best = heard[0];
+  let alternatives = heard.slice(1);
+  if (aiProviders.length > 0) {
     try {
-      const form = new FormData();
-      form.append('file', new Blob([bytes], { type }), `speech.${ext}`);
-      form.append('model', model);
-      form.append('language', 'en');
-      // Tells the model what kind of thing is being said, which helps with rare words
-      form.append(
-        'prompt',
-        'English only. Someone is saying an English word, phrase, idiom, quote or line of a song or poem to look it up in an English dictionary, for example: buoys, ubiquitous, by the same token.'
+      const pick = await generateJson(
+        `Two speech recognisers heard someone say an English word, phrase, idiom or expression they want to look up in a dictionary.
+Recogniser A heard: "${heard[0]}"
+Recogniser B heard: "${heard[1]}"
+The speaker may have a non-native accent and may have said it twice. Which dictionary entry did they most likely mean?
+Prefer real idioms, fixed expressions and less common words a learner would look up (e.g. "to say the least") over everyday phrases (e.g. "see you later").
+Return ONLY JSON: {"best": "the most likely entry, written as it appears in a dictionary, without repeating it", "alternatives": ["up to 3 other likely entries"]}`,
+        { timeoutMs: 7000 }
       );
-      const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
-        body: form,
-        signal: AbortSignal.timeout(20000)
-      });
-      if (r.status === 404 || r.status === 400) {
-        // Model not available on this account (or unsupported audio): try the next one
-        const detail = await r.text();
-        console.warn(`Transcription with ${model} failed (${r.status}): ${detail.slice(0, 200)}`);
-        if (r.status === 400 && !/model/i.test(detail)) {
-          return res.status(400).json({ error: "We couldn't read that recording. Try again, or type the word." });
-        }
-        continue;
+      if (typeof pick?.best === 'string' && pick.best.trim()) {
+        best = cleanTranscript(pick.best);
+        const others = [...(Array.isArray(pick.alternatives) ? pick.alternatives : []), ...heard]
+          .filter((a: any) => typeof a === 'string' && a.trim())
+          .map((a: string) => cleanTranscript(a));
+        alternatives = others.filter((a, i) => !sameText(a, best) && others.findIndex((b) => sameText(a, b)) === i).slice(0, 4);
       }
-      if (!r.ok) {
-        console.warn(`Transcription with ${model} failed (${r.status})`);
-        return res.status(502).json({ error: 'Voice search is busy right now. Try again, or type the word.' });
-      }
-      const data: any = await r.json();
-      const text = String(data.text || '').trim().replace(/[.!?]+$/, '');
-      if (text && !isEnglishScript(text)) {
-        console.warn(`Transcription with ${model} came back in another script ("${text}"), trying the next model`);
-        otherScript ||= text;
-        continue;
-      }
-      workingTranscribeModel ??= model;
-      return res.json({ text, model });
     } catch (err) {
-      console.warn(`Transcription with ${model} errored:`, err);
+      console.warn('Choosing between transcriptions failed:', err);
     }
   }
-  if (otherScript) {
-    return res.status(422).json({ error: "We couldn't make that out as English. Try saying it once more, a little slower, or type it." });
-  }
-  res.status(502).json({ error: 'Voice search is unavailable right now. Try again, or type the word.' });
+  console.log(`Voice search heard ${JSON.stringify(heard)} -> "${best}"`);
+  res.json({ text: best, alternatives, heardBy: 'ai' });
 });
 
 // ---------------------------------------------------------------------------
