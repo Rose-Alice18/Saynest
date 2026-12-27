@@ -8,6 +8,7 @@ import { speakWord } from '../utils/speech';
 import { clickableProps } from '../utils/a11y';
 import { SayNestBird } from './SayNestBird';
 import { VoiceGenderToggle } from './VoiceGenderToggle';
+import { siteName } from '../utils/linkWords';
 
 interface WordDetailScreenProps {
   word: WordEntry;
@@ -182,6 +183,23 @@ export const WordDetailScreen: React.FC<WordDetailScreenProps> = ({
             >
               Search for “{spellingFix.from}” instead
             </button>
+          )}
+        </div>
+      )}
+
+      {/* Where this word came from: back to the TikTok, video or page */}
+      {word.source?.url && (
+        <div className="mx-6 mt-3 flex items-center gap-2 min-w-0">
+          <a
+            href={word.source.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="shrink-0 py-1.5 px-3 bg-stone-900 hover:bg-stone-800 text-white rounded-full text-xs font-bold"
+          >
+            {/tiktok\.com|youtube\.com|youtu\.be/.test(word.source.url) ? `Watch on ${siteName(word.source.url)}` : `Open ${siteName(word.source.url)}`} ↗
+          </a>
+          {word.source.title && word.source.title.includes(':') && (
+            <span className="text-[11px] text-stone-500 truncate">{word.source.title.split(':').slice(1).join(':').trim()}</span>
           )}
         </div>
       )}

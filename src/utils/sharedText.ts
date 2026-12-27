@@ -18,7 +18,9 @@ export interface SharedText {
   book?: string;
   author?: string;
   /** A word or short phrase is looked up; anything longer is scanned for words */
-  kind: 'lookup' | 'passage' | 'list' | 'link';
+  kind: 'lookup' | 'passage' | 'list' | 'link' | 'links';
+  /** For several links: all of them */
+  urls?: string[];
   /** For links: the address (TikTok, YouTube, an article...) */
   url?: string;
 }
@@ -45,7 +47,9 @@ export function parseSharedText(raw: string): SharedText | null {
 
   // A link (e.g. shared from TikTok): read the post's caption for the word.
   // A word shared together with its page's link is still just that word.
-  const link = text.match(/https?:\/\/[^\s"'<>]+/i)?.[0];
+  const allLinks = [...new Set(text.match(/https?:\/\/[^\s"'<>]+/gi) || [])];
+  if (allLinks.length >= 2) return { text: '', urls: allLinks, kind: 'links' };
+  const link = allLinks[0];
   if (link) {
     const rest = text.replace(link, ' ').replace(QUOTES, '').replace(/\s+/g, ' ').trim();
     const restWords = rest ? rest.split(' ').length : 0;

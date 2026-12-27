@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { WordEntry, Collection } from './types';
+import { WordEntry, Collection, WordSource } from './types';
 import { INITIAL_WORDS, INITIAL_COLLECTIONS } from './data/initialData';
 import { lookupWord } from './utils/lookupService';
 import { dueWords, estimateMinutes, scheduleReview, ReviewRating } from './utils/review';
@@ -22,6 +22,7 @@ import type { ListedWord } from './utils/wordList';
 import { AccountButton } from './components/AccountButton';
 import { isCloudEnabled, useAuthUser, useCloudSync, signOut } from './utils/cloudSync';
 import { takeSharedTextFromUrl } from './utils/sharedText';
+import { wordFromUrl, linkSource, linksIn, siteName } from './utils/linkWords';
 import { QuickAddModal } from './components/QuickAddModal';
 import { BookSearchModal } from './components/BookSearchModal';
 
@@ -270,18 +271,75 @@ export default function App() {
     relatedExpressions: ai.relatedExpressions,
   });
 
-  // A link (TikTok, YouTube, an article): read its caption and find the word(s) it's about
-  const handleLink = async (url: string, extraText = '') => {
-    showToast('Reading the link…');
+  // ---------------------------------------------------------------------------
+  // Links: Google searches, dictionary pages, TikTok/YouTube videos, articles.
+  // Search and dictionary links already contain the word; others are read on
+  // the server (captions, titles). Every word keeps its link, so its page can
+  // show "Watch on TikTok" / "Open Google".
+  type LinkWord = { word: string; meaning?: string; source: WordSource };
+  const importSourcesRef = useRef<Record<string, WordSource>>({});
+
+  const resolveLink = async (url: string, extraText = '') => {
+    const local = wordFromUrl(url);
+    if (local) return { site: siteName(url), words: [{ word: local, source: linkSource(url) }] as LinkWord[] };
+    // One slow page must not hold up the rest: give each link 25 seconds
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25000);
+    let data: any;
     try {
-      const res = await fetch(`/api/link-words?url=${encodeURIComponent(url)}&text=${encodeURIComponent(extraText)}`);
-      const data = await res.json();
-      const found: { word: string; meaning?: string }[] = Array.isArray(data.words) ? data.words : [];
+      const res = await fetch(`/api/link-words?url=${encodeURIComponent(url)}&text=${encodeURIComponent(extraText)}`, { signal: controller.signal });
+      data = await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+    const source = linkSource(data.url || url, data.caption);
+    const words: LinkWord[] = (Array.isArray(data.words) ? data.words : []).map((w: any) => ({ word: w.word, meaning: w.meaning, source }));
+    return { site: (data.site as string) || siteName(url), words, reason: data.reason as string | undefined, caption: data.caption as string | undefined };
+  };
+
+  const openImportWithSources = (items: LinkWord[]) => {
+    importSourcesRef.current = Object.fromEntries(items.map((i) => [i.word.toLowerCase(), i.source]));
+    setImportText(items.map((w) => (w.meaning ? `${w.word} : ${w.meaning}` : w.word)).join('\n'));
+  };
+
+  // Several links at once (e.g. all your open tabs): read them all, then pick words to save
+  const handleLinks = async (urls: string[]) => {
+    const list = urls.slice(0, 25);
+    showToast(`Reading ${list.length} links…`);
+    const found: LinkWord[] = [];
+    let next = 0;
+    let read = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const url = list[next++];
+        try {
+          const r = await resolveLink(url);
+          found.push(...r.words);
+          if (r.words.length) read++;
+        } catch {}
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    const unique = found.filter((w, i) => found.findIndex((x) => x.word.toLowerCase() === w.word.toLowerCase()) === i);
+    if (!unique.length) {
+      showToast(navigator.onLine ? "Couldn't find words in those links. Paste the words themselves instead." : "You're offline. Reading links needs internet.");
+      return;
+    }
+    openImportWithSources(unique);
+    showToast(`Found ${unique.length} ${unique.length === 1 ? 'word' : 'words'} in ${read} of ${list.length} links`);
+  };
+
+  // One link: a single word opens straight away; several go to the import screen
+  const handleLink = async (url: string, extraText = '') => {
+    if (!wordFromUrl(url)) showToast('Reading the link…');
+    try {
+      const data = await resolveLink(url, extraText);
+      const found = data.words;
       const where = data.site || 'link';
       if (found.length === 1) {
-        handleSearchLookup(found[0].word);
+        handleSearchLookup(found[0].word, { source: found[0].source });
       } else if (found.length > 1) {
-        setImportText(found.map((w) => (w.meaning ? `${w.word} : ${w.meaning}` : w.word)).join('\n'));
+        openImportWithSources(found);
         showToast(`Found ${found.length} words in that ${where} post`);
       } else if (data.reason === 'unreadable') {
         showToast(`Couldn't read that ${where} link. Type the word from it in the search box instead.`);
@@ -294,13 +352,19 @@ export default function App() {
     }
   };
 
-  const handleSearchLookup = async (query: string, options: { exact?: boolean } = {}) => {
-    // A pasted link: read the post instead of looking up the address as a word
-    const pastedLink = query.match(/https?:\/\/[^\s"'<>]+/i)?.[0];
-    if (pastedLink) {
-      handleLink(pastedLink, query.replace(pastedLink, ' ').trim());
+  const handleSearchLookup = async (query: string, options: { exact?: boolean; source?: WordSource } = {}) => {
+    // Pasted link(s): read them instead of looking up the address as a word
+    const pastedLinks = linksIn(query);
+    if (pastedLinks.length > 1) {
+      handleLinks(pastedLinks);
       return;
     }
+    if (pastedLinks.length === 1) {
+      handleLink(pastedLinks[0], query.replace(pastedLinks[0], ' ').trim());
+      return;
+    }
+    // Keep where the word came from (e.g. a TikTok link) on the result
+    const withSource = (e: WordEntry): WordEntry => (options.source && !e.source ? { ...e, source: options.source } : e);
     const seq = ++lookupSeq.current; // ignore results from an older search
     setIsLoadingLookup(true);
     setIsEnhancingLookup(false);
@@ -310,12 +374,12 @@ export default function App() {
       if (seq !== lookupSeq.current) return;
 
       if (quick.source === 'seed' || quick.source === 'ai') {
-        showLookupResult(quick.entry);
+        showLookupResult(withSource(quick.entry));
         return;
       }
 
       if (quick.source === 'dictionary') {
-        showLookupResult(quick.entry);
+        showLookupResult(withSource(quick.entry));
         setIsLoadingLookup(false);
         setIsEnhancingLookup(true);
       }
@@ -327,7 +391,7 @@ export default function App() {
         // Nothing to show yet, so show whatever the full lookup found
         // (possibly the correctly spelt word, if the search was misspelt)
         setSpellingFix(full.spellingFix ?? null);
-        showLookupResult(full.entry);
+        showLookupResult(withSource(full.entry));
       } else if (full.source === 'ai') {
         const key = quick.entry.word.toLowerCase();
         const sameWord = (w: WordEntry) => w.word.toLowerCase() === key;
@@ -455,6 +519,7 @@ export default function App() {
         tags: [isPhrase ? 'phrase' : 'word'],
         isStarred: false,
         pendingDetails: true,
+        source: importSourcesRef.current[item.word.toLowerCase()],
         reviewStatus: { dueForReview: true, intervalDays: 0, repetitions: 0 }
       };
     });
@@ -742,6 +807,8 @@ export default function App() {
       handleSearchLookup(shared.text);
     } else if (shared.kind === 'list') {
       setImportText(shared.text);
+    } else if (shared.kind === 'links' && shared.urls?.length) {
+      handleLinks(shared.urls);
     } else if (shared.kind === 'link' && shared.url) {
       handleLink(shared.url, shared.text);
     } else {
@@ -1034,7 +1101,11 @@ export default function App() {
           savedWords={words}
           onCreateCollection={(title) => handleCreateCollection(title)}
           onImport={handleImportWords}
-          onClose={() => setImportText(null)}
+          onReadLinks={(urls) => handleLinks(urls)}
+          onClose={() => {
+            setImportText(null);
+            importSourcesRef.current = {};
+          }}
         />
       )}
 

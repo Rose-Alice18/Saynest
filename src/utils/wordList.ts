@@ -26,6 +26,7 @@ const cleanWord = (w: string) =>
 
 /** Split one line into a word (up to 5 words long) and an optional meaning */
 function parseLine(line: string): ListedWord | null {
+  if (/https?:\/\//i.test(line)) return null;
   const body = line.replace(MARKER, '').trim();
   if (!body) return null;
   const sep = body.match(SEPARATOR);

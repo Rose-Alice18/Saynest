@@ -70,6 +70,7 @@ export const SaveModal: React.FC<SaveModalProps> = ({
       collectionId: finalCollectionId || undefined,
       tags: finalTags,
       source: {
+        ...word.source,
         type: sourceType,
         title: sourceTitle.trim() || undefined,
         author: sourceAuthor.trim() || undefined,

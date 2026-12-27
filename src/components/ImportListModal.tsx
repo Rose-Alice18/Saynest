@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { X, ClipboardPaste, ListChecks, Check, Plus } from 'lucide-react';
 import { Collection, WordEntry } from '../types';
 import { parseWordList, ListedWord } from '../utils/wordList';
+import { linksIn } from '../utils/linkWords';
 
 interface ImportListModalProps {
   /** Text shared or pasted in already (e.g. a note from Apple Notes) */
@@ -11,6 +12,8 @@ interface ImportListModalProps {
   savedWords: WordEntry[];
   onCreateCollection: (title: string) => string;
   onImport: (items: ListedWord[], collectionId: string) => void;
+  /** Pasted links (tabs, TikToks): read them and come back with their words */
+  onReadLinks?: (urls: string[]) => void;
   onClose: () => void;
 }
 
@@ -20,11 +23,13 @@ export const ImportListModal: React.FC<ImportListModalProps> = ({
   savedWords,
   onCreateCollection,
   onImport,
+  onReadLinks,
   onClose
 }) => {
   const [text, setText] = useState(initialText);
   const [pasteError, setPasteError] = useState<string | null>(null);
   const items = useMemo(() => parseWordList(text), [text]);
+  const pastedLinks = useMemo(() => linksIn(text), [text]);
   const savedSet = useMemo(() => new Set(savedWords.map((w) => w.word.toLowerCase())), [savedWords]);
   // Everything is ticked except words already saved
   const [unticked, setUnticked] = useState<Set<string>>(new Set());
@@ -103,6 +108,25 @@ export const ImportListModal: React.FC<ImportListModalProps> = ({
               </span>
               <button type="button" onClick={() => { setText(''); setUnticked(new Set()); }} className="text-stone-600 underline">
                 Start over
+              </button>
+            </div>
+          )}
+
+          {pastedLinks.length > 0 && onReadLinks && (
+            <div className="p-3 bg-violet-50 border border-violet-200 rounded-xl space-y-2">
+              <p className="text-xs text-violet-950">
+                {pastedLinks.length === 1 ? 'There is a link here.' : `There are ${pastedLinks.length} links here.`} SayNest can open{' '}
+                {pastedLinks.length === 1 ? 'it' : 'them'} and find the words (Google searches, dictionary pages, TikTok and YouTube videos).
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  onReadLinks(pastedLinks);
+                  onClose();
+                }}
+                className="w-full py-2.5 bg-violet-900 hover:bg-violet-800 text-white rounded-xl text-xs font-bold"
+              >
+                Read {pastedLinks.length === 1 ? 'the link' : `${pastedLinks.length} links`}
               </button>
             </div>
           )}
