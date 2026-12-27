@@ -976,7 +976,7 @@ async function transcribeOnce(bytes: Buffer, type: string, ext: string, model: s
       method: 'POST',
       headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY}` },
       body: form,
-      signal: AbortSignal.timeout(20000)
+      signal: AbortSignal.timeout(12000)
     });
     if (r.status === 404 || r.status === 400) {
       const detail = await r.text();
@@ -1022,11 +1022,16 @@ app.post('/api/transcribe', async (req, res) => {
   if (bytes.length > 6_000_000) return res.status(413).json({ error: 'That recording was too long. Keep it under a minute.' });
   const ext = type.includes('mp4') || type.includes('m4a') || type.includes('aac') ? 'm4a' : type.includes('ogg') ? 'ogg' : type.includes('wav') ? 'wav' : type.includes('mpeg') ? 'mp3' : 'webm';
 
-  // Both listen at the same time
-  const [first, second] = await Promise.all([
-    transcribePrimary(bytes, type, ext),
-    transcribeOnce(bytes, type, ext, SECOND_TRANSCRIBE_MODEL)
-  ]);
+  // Both listen at the same time. Once one has answered, give the other at most
+  // 3 more seconds, so a slow listener never holds up the result.
+  const p1 = transcribePrimary(bytes, type, ext);
+  const p2 = transcribeOnce(bytes, type, ext, SECOND_TRANSCRIBE_MODEL);
+  const late: TranscribeResult = { fatal: 'busy' };
+  const firstDone = await Promise.race([p1, p2]);
+  const grace = <T,>(p: Promise<T>) => Promise.race([p, new Promise<TranscribeResult>((r) => setTimeout(() => r(late), 3000))]);
+  const [first, second] = firstDone.text !== undefined
+    ? await Promise.all([grace(p1), grace(p2)])
+    : await Promise.all([p1, p2]);
   const heard: string[] = [];
   for (const r of [first, second]) {
     if (r.text && isEnglishScript(r.text) && !heard.some((h) => sameText(h, r.text!))) heard.push(r.text);
@@ -1054,7 +1059,7 @@ Recogniser B heard: "${heard[1]}"
 The speaker may have a non-native accent and may have said it twice. Which dictionary entry did they most likely mean?
 Prefer real idioms, fixed expressions and less common words a learner would look up (e.g. "to say the least") over everyday phrases (e.g. "see you later").
 Return ONLY JSON: {"best": "the most likely entry, written as it appears in a dictionary, without repeating it", "alternatives": ["up to 3 other likely entries"]}`,
-        { timeoutMs: 7000 }
+        { timeoutMs: 5000 }
       );
       if (typeof pick?.best === 'string' && pick.best.trim()) {
         best = cleanTranscript(pick.best);

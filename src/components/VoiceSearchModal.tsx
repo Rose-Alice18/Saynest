@@ -23,6 +23,8 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
   const recordingRef = useRef<Recording | null>(null);
   const [isTranscribing, setIsTranscribing] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  // After SayNest's listening fails (e.g. a blocked network), the next try uses the phone's
+  const usePhoneNextRef = useRef(false);
   // Which engine heard it, shown small so a bad result can be traced
   const [heardBy, setHeardBy] = useState<'ai' | 'phone' | null>(null);
   const watchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -44,7 +46,7 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
     if (typeof window === 'undefined') return;
     setHeardBy(null);
     recordingRef.current?.cancel();
-    if (await isAccurateVoiceAvailable()) {
+    if (!usePhoneNextRef.current && (await isAccurateVoiceAvailable())) {
       setErrorStatus(null);
       setTranscript('');
       setAlternatives([]);
@@ -88,7 +90,13 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
           setErrorStatus(err.message);
           return;
         }
-        // The transcription service failed: use the phone's own recognition instead
+        // SayNest's listening failed. iPhones only let the phone's own recognition
+        // start from a tap, so ask for one rather than starting it here.
+        usePhoneNextRef.current = true;
+        setErrorStatus(
+          `${err instanceof VoiceError ? err.message : "SayNest couldn't listen just now."} Tap Listen Again to use your phone's listening instead, or type the word.`
+        );
+        return;
       }
     }
     startBrowserRecognition();
@@ -298,7 +306,24 @@ export const VoiceSearchModal: React.FC<VoiceSearchModalProps> = ({
               Done
             </button>
           )}
-          {isTranscribing && <Loader2 className="mt-3 w-5 h-5 animate-spin text-stone-700" />}
+          {isTranscribing && (
+            <div className="mt-3 flex flex-col items-center gap-2">
+              <Loader2 className="w-5 h-5 animate-spin text-stone-700" />
+              <button
+                type="button"
+                onClick={() => {
+                  recordingRef.current?.cancel();
+                  recordingRef.current = null;
+                  setIsTranscribing(false);
+                  setIsRecording(false);
+                  setIsListening(false);
+                }}
+                className="text-xs font-semibold text-stone-600 underline"
+              >
+                Type it instead
+              </button>
+            </div>
+          )}
           {!isListening && !isTranscribing && (
             <button
               type="button"

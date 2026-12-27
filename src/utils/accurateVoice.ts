@@ -62,7 +62,9 @@ export async function startRecording(callbacks: { onSpeech?: () => void; onTrans
   try {
     const Ctx = window.AudioContext || (window as any).webkitAudioContext;
     audioCtx = new Ctx();
-    await audioCtx.resume().catch(() => {});
+    // On iPhone this can hang without the original tap: never wait more than half a second
+    await Promise.race([audioCtx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 500))]);
+    if (audioCtx.state !== 'running') throw new Error('Level meter unavailable');
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = 1024;
     audioCtx.createMediaStreamSource(stream).connect(analyser);
@@ -119,11 +121,26 @@ export async function startRecording(callbacks: { onSpeech?: () => void; onTrans
       reader.onerror = () => reject(reader.error);
       reader.readAsDataURL(blob);
     });
-    const res = await fetch('/api/transcribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audio, mimeType: blob.type })
-    });
+    // Give up after 20s (a blocked network, e.g. a campus firewall, can leave
+    // the request hanging) and let the phone's own recognition take over
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    let res: Response;
+    try {
+      res = await fetch('/api/transcribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ audio, mimeType: blob.type }),
+        signal: controller.signal
+      });
+    } catch {
+      throw new VoiceError(
+        'server',
+        navigator.onLine ? 'SayNest took too long to answer (a network, like campus Wi-Fi, may be blocking it).' : "You're offline."
+      );
+    } finally {
+      clearTimeout(timer);
+    }
     const data = await res.json().catch(() => ({}));
     if (res.status === 422) throw new VoiceError('unclear', data.error || "We couldn't make that out. Try once more, a little slower.");
     if (!res.ok) throw new VoiceError('server', data.error || 'Voice search is unavailable right now. Type the word instead.');
